@@ -7,7 +7,24 @@
 
 { config, lib, pkgs, utils, ... }:
 
+let
+  cfg = config.jetson-flash;
+in
 {
+  options.jetson-flash = {
+    consoleOutput = lib.mkOption {
+      type = lib.types.enum [ "usb-serial" "console" ];
+      default = "usb-serial";
+      description = ''
+        Where to direct the flash job's progress and rescue output. "usb-serial" exports the
+        USB serial gadget for a host PC running the initrd flash script; "console" skips the
+        gadget entirely and writes to the initrd console, for BMC-driven RCM boots where
+        nothing reads the gadget serial and writes to it would block once its buffer fills.
+      '';
+    };
+  };
+
+  config = {
   system.stateVersion = lib.trivial.release;
 
   boot = {
@@ -87,7 +104,7 @@
         };
 
         services = {
-          jetson-usb-gadget = {
+          jetson-usb-gadget = lib.mkIf (cfg.consoleOutput == "usb-serial") {
             wantedBy = [ "usb-gadget.target" ];
             requires = [ "sys-kernel-config.mount" ];
             after = [ "sys-kernel-config.mount" ];
@@ -111,10 +128,18 @@
             '';
           };
 
+          # The flashing job, with progress directed per jetson-flash.consoleOutput: onto the
+          # gadget serial for host-driven flashing, or the initrd console for BMC-driven RCM
+          # boots, where the gadget is not even set up.
           jetson-flash = {
             wantedBy = [ "jetson-flash.target" ];
-            requires = [ "${utils.escapeSystemdPath "/dev/jetson-flash-serial"}.device" ];
-            after = [ "jetson-usb-gadget.service" "${utils.escapeSystemdPath "/dev/jetson-flash-serial"}.device" ];
+            requires = lib.optionals (cfg.consoleOutput == "usb-serial") [
+              "${utils.escapeSystemdPath "/dev/jetson-flash-serial"}.device"
+            ];
+            after = lib.optionals (cfg.consoleOutput == "usb-serial") [
+              "jetson-usb-gadget.service"
+              "${utils.escapeSystemdPath "/dev/jetson-flash-serial"}.device"
+            ];
             onFailure = [ "rescue.target" ];
             unitConfig = {
               OnFailureJobMode = "isolate";
@@ -126,15 +151,17 @@
             path = [ pkgs.coreutils ];
             script = ''
               set -o pipefail
+            '' + lib.optionalString (cfg.consoleOutput == "usb-serial") ''
 
               # Allow USB enumeration and the host serial connection to complete.
               sleep 5
 
               exec 3>/dev/jetson-flash-serial
               stty --file=/dev/jetson-flash-serial raw -echo
+            '' + ''
 
-              '${lib.getExe flashFromDevice}' '${signedFirmware}' 2>&1 | tee /proc/self/fd/3
-              echo "Flashing platform firmware successful. Rebooting now." | tee /proc/self/fd/3
+              '${lib.getExe flashFromDevice}' '${signedFirmware}'${lib.optionalString (cfg.consoleOutput == "usb-serial") " 2>&1 | tee /proc/self/fd/3"}
+              echo "Flashing platform firmware successful. Rebooting now."${lib.optionalString (cfg.consoleOutput == "usb-serial") " 2>&1 | tee /proc/self/fd/3"}
             '';
           };
 
@@ -154,5 +181,6 @@
         };
       };
     };
+  };
   };
 }
